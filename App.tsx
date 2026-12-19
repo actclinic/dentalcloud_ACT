@@ -87,7 +87,17 @@ import { getAllFilteredAuditRows, getAuditDirectoryPage, type AuditDirectoryPage
 import { loadMlsDirectoryPage, type MlsDirectoryQuery, type MlsLoadProgress } from './services/mlsDirectory';
 import { mergePatientsById } from './utils/patientMerge';
 import { formatPaymentAllocations, formatPaymentMethod, getPaymentAllocationTotal, getPaymentHeaderMethod, isSelectablePaymentMethod, normalizePaymentAllocations, normalizePaymentMethod, PAYMENT_METHOD_OPTIONS, validatePaymentAllocations } from './utils/paymentMethods';
-import { buildLegacyPaymentReceiptSnapshot, buildPaymentReceiptSnapshot, getPaymentReceiptCapturedValue, mergePaymentTreatmentBatch, normalizePaymentReceiptSnapshot } from './utils/paymentReceipt';
+import {
+  buildLegacyPaymentReceiptSnapshot,
+  buildPaymentReceiptSnapshot,
+  getPaymentReceiptCapturedValue,
+  hydratePaymentReceiptSnapshotTreatments,
+  mergePaymentTreatmentBatch,
+  normalizePaymentReceiptSnapshot,
+  paymentReceiptNeedsTreatmentHydration,
+  resolveUnpaidMedicinesForPayment,
+  resolveUnpaidTreatmentsForPayment
+} from './utils/paymentReceipt';
 import { hasRecordedServiceFeeForVisit } from './utils/serviceFee';
 import { getPaymentDedupeKey } from './utils/paymentTreatmentAllocation';
 import { validateAuthoritativePaymentTreatments } from './utils/paymentTreatmentValidation';
@@ -2830,25 +2840,34 @@ const App: React.FC = () => {
   });
 
   const resolvePaymentReceiptSnapshotForViewer = async (payment: PaymentRecord): Promise<PaymentReceiptSnapshot> => {
-    if (payment.receiptSnapshot) return payment.receiptSnapshot;
-    const identity = await getReceiptIdentityForLocation(payment.location_id || '');
-    return buildLegacyPaymentReceiptSnapshot(payment, buildReceiptClinicContext(identity));
-  };
+    const baseSnapshot = payment.receiptSnapshot
+      ? payment.receiptSnapshot
+      : buildLegacyPaymentReceiptSnapshot(
+          payment,
+          buildReceiptClinicContext(await getReceiptIdentityForLocation(payment.location_id || ''))
+        );
 
-  const getMatchedMedicineSalesForReceipt = (
-    patientId: string,
-    selectedTreatments: ClinicalRecord[],
-    referenceDate?: string
-  ): MedicineSale[] => {
-    const selectedTreatmentIds = new Set(selectedTreatments.map((treatment) => treatment.id));
-    const selectedDates = new Set(selectedTreatments.map((treatment) => treatment.date).filter(Boolean));
+    if (!paymentReceiptNeedsTreatmentHydration(payment, baseSnapshot)) {
+      return baseSnapshot;
+    }
 
-    return medicineSales.filter((sale) => {
-      if (sale.patient_id !== patientId) return false;
-      if (sale.treatment_id && selectedTreatmentIds.has(sale.treatment_id)) return true;
-      if (sale.date && selectedDates.has(sale.date)) return true;
-      if (!sale.treatment_id && referenceDate && sale.date === referenceDate) return true;
-      return false;
+    const isSelectedPatient = selectedPatient?.id === payment.patientId;
+    const [patientTreatments, patientPayments] = await Promise.all([
+      isSelectedPatient && !treatmentHistoryLoading
+        ? Promise.resolve(treatmentHistory)
+        : api.treatments.getHistory(payment.patientId, { includeCommissionEntries: false }).catch(() => []),
+      isSelectedPatient && !patientPaymentHistoryLoading && patientPaymentRecords.length > 0
+        ? Promise.resolve(patientPaymentRecords)
+        : api.finance.getPatientPayments(payment.patientId, payment.location_id || undefined).catch(() =>
+            getPatientPaymentHistory([payment, ...paymentRecords], payment.patientId)
+          )
+    ]);
+
+    return hydratePaymentReceiptSnapshotTreatments({
+      payment,
+      snapshot: baseSnapshot,
+      treatments: patientTreatments,
+      patientPayments: getPatientPaymentHistory([payment, ...patientPayments], payment.patientId)
     });
   };
 
@@ -2893,13 +2912,20 @@ const App: React.FC = () => {
   };
 
   const openPaymentModalWithCategory = (category: 'NEW' | 'RETURNING' | null, explicitServiceFeeAmount?: number) => {
-    const currentBatchForPatient = latestTreatmentBatch.filter(
-      (record) => record.patient_id === selectedPatient?.id
-    );
-    const currentTreatmentTotal = currentBatchForPatient.reduce(
-      (sum, record) => sum + Math.max(0, Number(record.cost || 0)),
-      0
-    );
+    const paymentDate = toLocalISODate(new Date());
+    const patientBalance = Math.max(0, Number(selectedPatient?.balance || 0));
+    const paymentLocationId = selectedPatient?.location_id || currentLocationId;
+    const resolvedUnpaid = selectedPatient
+      ? resolveUnpaidTreatmentsForPayment({
+          patientId: selectedPatient.id,
+          locationId: paymentLocationId,
+          treatments: treatmentHistory,
+          priorPayments: getPatientPaymentHistory([...patientPaymentRecords, ...paymentRecords], selectedPatient.id),
+          sessionBatch: latestTreatmentBatch,
+          paymentDate
+        })
+      : { treatments: [], remainingTotal: 0 };
+    const currentTreatmentTotal = Math.min(patientBalance, resolvedUnpaid.remainingTotal);
     const serviceFeeAmount = explicitServiceFeeAmount !== undefined
       ? Math.max(0, explicitServiceFeeAmount)
       : category === 'NEW'
@@ -2909,12 +2935,12 @@ const App: React.FC = () => {
           : 0;
     const previousBalance = Math.max(
       0,
-      Math.max(0, Number(selectedPatient?.balance || 0)) - currentTreatmentTotal
+      patientBalance - currentTreatmentTotal
     );
 
     setPaymentDraft({
-      treatments: currentBatchForPatient,
-      amountTendered: Math.max(0, Number(selectedPatient?.balance || 0)) + serviceFeeAmount,
+      treatments: resolvedUnpaid.treatments,
+      amountTendered: patientBalance + serviceFeeAmount,
       previousBalance,
       currentTreatmentTotal,
       serviceFeeAmount,
@@ -4093,21 +4119,53 @@ const App: React.FC = () => {
       const paymentDate = toLocalISODate(new Date());
       const submissionKey = paymentSubmissionKeyRef.current || createPaymentSubmissionKey();
       paymentSubmissionKeyRef.current = submissionKey;
-      const matchedMedicineSales = getMatchedMedicineSalesForReceipt(
-        selectedPatient.id,
-        selectedPaymentTreatments,
-        paymentDate
-      );
-      const authoritativeTreatmentHistory = selectedPaymentTreatments.length > 0
-        ? await api.treatments.getHistory(selectedPatient.id)
+      const paymentLocationId = selectedPatient.location_id || currentLocationId;
+      const [authoritativeTreatmentHistory, authoritativePatientPayments, authoritativeMedicineSales] = await Promise.all([
+        api.treatments.getHistory(selectedPatient.id, { includeCommissionEntries: false }),
+        api.finance.getPatientPayments(selectedPatient.id, paymentLocationId).catch(() =>
+          getPatientPaymentHistory([...patientPaymentRecords, ...paymentRecords], selectedPatient.id)
+        ),
+        api.medicines.getSales(paymentLocationId, selectedPatient.id).catch(() =>
+          patientMedicineSales.length > 0
+            ? patientMedicineSales
+            : medicineSales.filter((sale) => sale.patient_id === selectedPatient.id)
+        )
+      ]);
+      const validatedSelectedTreatments = selectedPaymentTreatments.length > 0
+        ? validateAuthoritativePaymentTreatments(
+            selectedPaymentTreatments,
+            authoritativeTreatmentHistory,
+            selectedPatient.id,
+            paymentLocationId
+          )
         : [];
+      const resolvedUnpaid = resolveUnpaidTreatmentsForPayment({
+        patientId: selectedPatient.id,
+        locationId: paymentLocationId,
+        treatments: authoritativeTreatmentHistory,
+        priorPayments: authoritativePatientPayments,
+        sessionBatch: latestTreatmentBatch,
+        paymentDate
+      });
+      const mergedPaymentTreatments = mergePaymentTreatmentBatch(
+        validatedSelectedTreatments,
+        resolvedUnpaid.treatments,
+        selectedPatient.id
+      );
       const authoritativePaymentTreatments = validateAuthoritativePaymentTreatments(
-        selectedPaymentTreatments,
+        mergedPaymentTreatments,
         authoritativeTreatmentHistory,
         selectedPatient.id,
-        selectedPatient.location_id || currentLocationId
+        paymentLocationId
       );
-      const paymentReceiptIdentity = await getReceiptIdentityForLocation(selectedPatient.location_id || currentLocationId);
+      const matchedMedicineSales = resolveUnpaidMedicinesForPayment({
+        patientId: selectedPatient.id,
+        medicineSales: authoritativeMedicineSales,
+        selectedTreatments: authoritativePaymentTreatments,
+        priorPayments: authoritativePatientPayments,
+        paymentDate
+      });
+      const paymentReceiptIdentity = await getReceiptIdentityForLocation(paymentLocationId);
       const provisionalReceiptSnapshot = buildPaymentReceiptSnapshot({
         patient: selectedPatient,
         amountPaid: paymentAmountTendered,
@@ -4196,6 +4254,7 @@ const App: React.FC = () => {
       setAssistantPaymentRecords((prev) => [paymentRecord, ...prev]);
 
       setSelectedPatient({ ...selectedPatient, balance: res.new_balance });
+      setTreatmentHistory(authoritativeTreatmentHistory);
       setLatestTreatmentBatch([]);
       setLastPaymentAmount(paymentAmountTendered);
       setLastPaymentRecord(paymentRecord);
@@ -6957,7 +7016,14 @@ const App: React.FC = () => {
         <Suspense fallback={<div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center"><Loader2 className="animate-spin text-white w-10 h-10" /></div>}>
           <TreatmentSelectionModal
             treatments={treatmentHistory}
-            medicines={selectedPatient ? medicineSales.filter((sale) => sale.patient_id === selectedPatient.id) : []}
+            medicines={selectedPatient
+              ? Array.from(new Map(
+                  [
+                    ...medicineSales.filter((sale) => sale.patient_id === selectedPatient.id),
+                    ...patientMedicineSales.filter((sale) => sale.patient_id === selectedPatient.id)
+                  ].map((sale) => [sale.id, sale])
+                ).values())
+              : []}
             currency={currency}
             onConfirm={handleTreatmentSelectionConfirm}
             onClose={() => setShowTreatmentSelection(false)}

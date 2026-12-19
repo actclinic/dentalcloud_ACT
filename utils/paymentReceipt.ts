@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import type { Currency } from './currency';
 import { getPaymentHeaderMethod, normalizePaymentAllocations, normalizePaymentMethod } from './paymentMethods';
+import { dedupePaymentRecords, getPaymentTreatmentIds } from './paymentTreatmentAllocation';
 import { resolveReceiptHeaderTitle } from './receiptPreferences';
 
 type ReceiptClinicContext = {
@@ -284,5 +285,327 @@ export const buildLegacyPaymentReceiptSnapshot = (
       serviceFeeCategory: null,
       recordedByUserName: normalizeString(payment.createdByUserName) || null
     }
+  };
+};
+
+const roundMoney = (amount: number): number => Math.round(amount * 100) / 100;
+
+const parseTimestampMs = (value?: string | null): number | null => {
+  if (!value || typeof value !== 'string') return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+const isCreatedStrictlyAfter = (recordCreatedAt?: string | null, paymentCreatedAt?: string | null): boolean => {
+  const recordMs = parseTimestampMs(recordCreatedAt);
+  const paymentMs = parseTimestampMs(paymentCreatedAt);
+  if (recordMs === null || paymentMs === null) return false;
+  return recordMs > paymentMs + 1000;
+};
+
+const isCreatedAtOrBefore = (recordCreatedAt?: string | null, paymentCreatedAt?: string | null): boolean => {
+  const recordMs = parseTimestampMs(recordCreatedAt);
+  const paymentMs = parseTimestampMs(paymentCreatedAt);
+  if (recordMs === null || paymentMs === null) return false;
+  return recordMs <= paymentMs + 1000;
+};
+
+const isFullSettlementPayment = (payment: PaymentRecord): boolean => {
+  if (payment.type === 'PARTIAL') return false;
+  return Math.max(0, normalizeNumber(payment.remainingBalance)) <= 0;
+};
+
+const sortTreatmentsChronologically = (treatments: ClinicalRecord[]): ClinicalRecord[] =>
+  [...treatments].sort((left, right) => (
+    normalizeString(left.date).localeCompare(normalizeString(right.date))
+    || normalizeString(left.created_at).localeCompare(normalizeString(right.created_at))
+    || normalizeString(left.id).localeCompare(normalizeString(right.id))
+  ));
+
+const sortPaymentsChronologically = (payments: PaymentRecord[]): PaymentRecord[] =>
+  [...payments].sort((left, right) => (
+    normalizeString(left.date).localeCompare(normalizeString(right.date))
+    || normalizeString(left.createdAt || left.receiptSnapshot?.createdAt).localeCompare(
+      normalizeString(right.createdAt || right.receiptSnapshot?.createdAt)
+    )
+    || normalizeString(left.id).localeCompare(normalizeString(right.id))
+  ));
+
+const getPaymentTreatmentBudget = (payment: PaymentRecord): number => {
+  const collected = roundMoney(Math.max(0, normalizeNumber(payment.clearedAmount ?? payment.amount)));
+  const serviceFee = roundMoney(Math.max(0, normalizeNumber(payment.receiptSnapshot?.payment?.serviceFeeAmount)));
+  const medicineTotal = roundMoney(
+    (payment.receiptSnapshot?.medicines || []).reduce(
+      (sum, item) => sum + Math.max(0, normalizeNumber(item.totalPrice)),
+      0
+    )
+  );
+  return roundMoney(Math.max(0, collected - serviceFee - medicineTotal));
+};
+
+const simulatePaymentTreatmentLedger = (
+  treatments: ClinicalRecord[],
+  payments: PaymentRecord[]
+) => {
+  const sortedTreatments = sortTreatmentsChronologically(treatments);
+  const treatmentById = new Map(sortedTreatments.map((treatment) => [treatment.id, treatment]));
+  const remainingByTreatment = new Map<string, number>(
+    sortedTreatments.map((treatment) => [treatment.id, roundMoney(Math.max(0, normalizeNumber(treatment.cost)))])
+  );
+  const sortedPayments = sortPaymentsChronologically(dedupePaymentRecords(payments));
+  const allocationsByPayment = new Map<string, string[]>();
+  const settledZeroCostIds = new Set<string>();
+
+  sortedPayments.forEach((payment) => {
+    const paymentDate = normalizeString(payment.date) || normalizeString(payment.createdAt).slice(0, 10);
+    const paymentCreatedAt = payment.createdAt || payment.receiptSnapshot?.createdAt || null;
+    let amountLeft = getPaymentTreatmentBudget(payment);
+    const allocatedIds: string[] = [];
+
+    const explicitIds = getPaymentTreatmentIds(payment);
+    explicitIds.forEach((id) => {
+      const treatment = treatmentById.get(id);
+      if (treatment && Math.max(0, normalizeNumber(treatment.cost)) === 0) {
+        settledZeroCostIds.add(id);
+      }
+    });
+
+    if (amountLeft > 0 && explicitIds.length > 0) {
+      const explicitTreatments = explicitIds
+        .map((id) => treatmentById.get(id))
+        .filter((treatment): treatment is ClinicalRecord => (
+          !!treatment && (remainingByTreatment.get(treatment.id) || 0) > 0
+        ));
+      const totalRemaining = roundMoney(
+        explicitTreatments.reduce((sum, treatment) => sum + (remainingByTreatment.get(treatment.id) || 0), 0)
+      );
+      const allocatable = roundMoney(Math.min(amountLeft, totalRemaining));
+      let distributed = 0;
+
+      explicitTreatments.forEach((treatment, index) => {
+        const remaining = remainingByTreatment.get(treatment.id) || 0;
+        const share = index === explicitTreatments.length - 1
+          ? roundMoney(Math.min(remaining, allocatable - distributed))
+          : roundMoney(Math.min(remaining, totalRemaining > 0 ? allocatable * (remaining / totalRemaining) : 0));
+        if (share <= 0) return;
+        remainingByTreatment.set(treatment.id, roundMoney(remaining - share));
+        distributed = roundMoney(distributed + share);
+        allocatedIds.push(treatment.id);
+      });
+      amountLeft = roundMoney(amountLeft - distributed);
+    }
+
+    if (amountLeft > 0) {
+      for (const treatment of sortedTreatments) {
+        if (amountLeft <= 0) break;
+        const treatmentDate = normalizeString(treatment.date);
+        if (paymentDate && treatmentDate && treatmentDate > paymentDate) continue;
+        if (paymentDate && treatmentDate === paymentDate && isCreatedStrictlyAfter(treatment.created_at, paymentCreatedAt)) {
+          continue;
+        }
+        const remaining = remainingByTreatment.get(treatment.id) || 0;
+        if (remaining <= 0) continue;
+        const share = roundMoney(Math.min(remaining, amountLeft));
+        remainingByTreatment.set(treatment.id, roundMoney(remaining - share));
+        amountLeft = roundMoney(amountLeft - share);
+        allocatedIds.push(treatment.id);
+      }
+    }
+
+    allocationsByPayment.set(payment.id, Array.from(new Set(allocatedIds)));
+
+    if (isFullSettlementPayment(payment) && paymentDate) {
+      sortedTreatments.forEach((treatment) => {
+        const treatmentDate = normalizeString(treatment.date);
+        if (!treatmentDate) return;
+        const settledByEarlierDate = treatmentDate < paymentDate;
+        const settledSameDayBeforePayment = treatmentDate === paymentDate
+          && isCreatedAtOrBefore(treatment.created_at, paymentCreatedAt);
+        if (settledByEarlierDate || settledSameDayBeforePayment) {
+          remainingByTreatment.set(treatment.id, 0);
+          if (Math.max(0, normalizeNumber(treatment.cost)) === 0) {
+            settledZeroCostIds.add(treatment.id);
+          }
+        }
+      });
+    }
+  });
+
+  return {
+    sortedTreatments,
+    treatmentById,
+    remainingByTreatment,
+    allocationsByPayment,
+    settledZeroCostIds,
+    sortedPayments
+  };
+};
+
+export const resolveUnpaidTreatmentsForPayment = (params: {
+  patientId: string;
+  locationId?: string;
+  treatments: ClinicalRecord[];
+  priorPayments: PaymentRecord[];
+  sessionBatch?: ClinicalRecord[];
+  paymentDate: string;
+}): { treatments: ClinicalRecord[]; remainingTotal: number } => {
+  const belongsToScope = (record: ClinicalRecord) => (
+    record.patient_id === params.patientId
+    && (!params.locationId || record.location_id === params.locationId)
+  );
+  const scopedSessionBatch = (params.sessionBatch || []).filter(belongsToScope);
+  const scopedTreatments = (params.treatments || []).filter(belongsToScope);
+  const mergedTreatments = Array.from(new Map(
+    [...scopedSessionBatch, ...scopedTreatments].map((record) => [record.id, record])
+  ).values());
+  const sessionBatchIds = new Set(scopedSessionBatch.map((record) => record.id));
+  const patientPayments = (params.priorPayments || []).filter((payment) => payment.patientId === params.patientId);
+
+  const { sortedTreatments, remainingByTreatment, settledZeroCostIds } = simulatePaymentTreatmentLedger(
+    mergedTreatments,
+    patientPayments
+  );
+
+  const selected = sortedTreatments.filter((treatment) => {
+    const remaining = remainingByTreatment.get(treatment.id) || 0;
+    if (remaining > 0) return true;
+    if (sessionBatchIds.has(treatment.id)) return true;
+    return (
+      Math.max(0, normalizeNumber(treatment.cost)) === 0
+      && normalizeString(treatment.date) === normalizeString(params.paymentDate)
+      && !settledZeroCostIds.has(treatment.id)
+    );
+  });
+
+  const remainingTotal = roundMoney(
+    selected.reduce((sum, treatment) => sum + (remainingByTreatment.get(treatment.id) || 0), 0)
+  );
+
+  return { treatments: selected, remainingTotal };
+};
+
+export const resolveUnpaidMedicinesForPayment = (params: {
+  patientId: string;
+  medicineSales: MedicineSale[];
+  selectedTreatments: ClinicalRecord[];
+  priorPayments: PaymentRecord[];
+  paymentDate: string;
+}): MedicineSale[] => {
+  const patientPayments = sortPaymentsChronologically(
+    dedupePaymentRecords((params.priorPayments || []).filter((payment) => payment.patientId === params.patientId))
+  );
+  const capturedMedicineIds = new Set<string>();
+  let latestFullSettlement: PaymentRecord | null = null;
+
+  patientPayments.forEach((payment) => {
+    (payment.receiptSnapshot?.medicines || []).forEach((medicine) => {
+      if (medicine.id) capturedMedicineIds.add(medicine.id);
+    });
+    if (isFullSettlementPayment(payment)) {
+      latestFullSettlement = payment;
+    }
+  });
+
+  const selectedTreatmentIds = new Set((params.selectedTreatments || []).map((treatment) => treatment.id));
+  const selectedDates = new Set(
+    (params.selectedTreatments || []).map((treatment) => normalizeString(treatment.date)).filter(Boolean)
+  );
+  const paymentDate = normalizeString(params.paymentDate);
+  const fullSettlementDate = latestFullSettlement
+    ? normalizeString((latestFullSettlement as PaymentRecord).date)
+      || normalizeString((latestFullSettlement as PaymentRecord).createdAt).slice(0, 10)
+    : '';
+  const fullSettlementCreatedAt = latestFullSettlement
+    ? ((latestFullSettlement as PaymentRecord).createdAt || (latestFullSettlement as PaymentRecord).receiptSnapshot?.createdAt || null)
+    : null;
+
+  const dedupedSales = Array.from(new Map(
+    (params.medicineSales || [])
+      .filter((sale) => sale.patient_id === params.patientId)
+      .map((sale) => [sale.id, sale])
+  ).values());
+
+  return dedupedSales.filter((sale) => {
+    if (capturedMedicineIds.has(sale.id)) return false;
+    const saleDate = normalizeString(sale.date);
+    if (fullSettlementDate && saleDate) {
+      if (saleDate < fullSettlementDate) return false;
+      if (saleDate === fullSettlementDate && isCreatedAtOrBefore((sale as MedicineSale & { created_at?: string }).created_at, fullSettlementCreatedAt)) {
+        return false;
+      }
+    }
+    if (sale.treatment_id && selectedTreatmentIds.has(sale.treatment_id)) return true;
+    if (saleDate && selectedDates.has(saleDate)) return true;
+    if (!sale.treatment_id && paymentDate && saleDate === paymentDate) return true;
+    return false;
+  });
+};
+
+export const paymentReceiptNeedsTreatmentHydration = (
+  payment: PaymentRecord,
+  snapshot: PaymentReceiptSnapshot
+): boolean => {
+  if ((snapshot.treatments || []).length > 0) return false;
+  if ((payment.treatmentIds || []).filter(Boolean).length > 0) return true;
+  const unexplainedAmount = roundMoney(
+    Math.max(0, normalizeNumber(snapshot.payment.amountPaid)) - getPaymentReceiptCapturedValue(snapshot)
+  );
+  return unexplainedAmount > 0;
+};
+
+export const hydratePaymentReceiptSnapshotTreatments = (params: {
+  payment: PaymentRecord;
+  snapshot: PaymentReceiptSnapshot;
+  treatments: ClinicalRecord[];
+  patientPayments: PaymentRecord[];
+}): PaymentReceiptSnapshot => {
+  if (!paymentReceiptNeedsTreatmentHydration(params.payment, params.snapshot)) {
+    return params.snapshot;
+  }
+
+  const scopedTreatments = (params.treatments || []).filter((treatment) => (
+    treatment.patient_id === params.payment.patientId
+    && (!params.payment.location_id || treatment.location_id === params.payment.location_id)
+  ));
+  if (scopedTreatments.length === 0) return params.snapshot;
+
+  const treatmentById = new Map(scopedTreatments.map((treatment) => [treatment.id, treatment]));
+  const explicitIds = Array.from(new Set((params.payment.treatmentIds || []).filter(Boolean)));
+  if (explicitIds.length > 0) {
+    const explicitTreatments = explicitIds
+      .map((id) => treatmentById.get(id))
+      .filter((treatment): treatment is ClinicalRecord => !!treatment);
+    if (explicitTreatments.length > 0) {
+      return {
+        ...params.snapshot,
+        treatments: buildTreatmentLines(explicitTreatments)
+      };
+    }
+  }
+
+  const targetPayment: PaymentRecord = {
+    ...params.payment,
+    receiptSnapshot: params.snapshot
+  };
+  const combinedPayments = [
+    targetPayment,
+    ...(params.patientPayments || []).filter(
+      (candidate) => candidate.patientId === params.payment.patientId && candidate.id !== params.payment.id
+    )
+  ];
+  const { allocationsByPayment, sortedTreatments } = simulatePaymentTreatmentLedger(
+    scopedTreatments,
+    combinedPayments
+  );
+
+  const allocatedIds = new Set(allocationsByPayment.get(params.payment.id) || []);
+  if (allocatedIds.size === 0) return params.snapshot;
+
+  const matchedTreatments = sortedTreatments.filter((treatment) => allocatedIds.has(treatment.id));
+  if (matchedTreatments.length === 0) return params.snapshot;
+
+  return {
+    ...params.snapshot,
+    treatments: buildTreatmentLines(matchedTreatments)
   };
 };
